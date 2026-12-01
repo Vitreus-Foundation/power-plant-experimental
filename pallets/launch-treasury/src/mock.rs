@@ -3,15 +3,17 @@
 //! and two stand-ins for the Foundation's pallets:
 //!
 //! - `MockStaking` — a ledger that enforces the rules of `energy-generation`
-//!   this pallet depends on, read from its source at `423740e`: `bond`
-//!   needs `value ≥ ED`; `bond_extra` bonds `min(free − total, extra)` and
-//!   does not touch cooperation targets; `cooperate` needs `active ≥
-//!   MinCooperatorBond`, the stash's reputation, and every target
+//!   this pallet depends on, read from its source at `423740e` and updated
+//!   for the stake hold: `bond` and `bond_extra` bond at most the free
+//!   balance minus ED, and `bond` fails if that is under ED;
+//!   `bond_extra` does not touch cooperation targets; `cooperate` needs
+//!   `active ≥ MinCooperatorBond`, the stash's reputation, and every target
 //!   cooperable, all-or-nothing; `unbond` refuses to leave a cooperator
 //!   under `MinCooperatorBond` (chill first), merges chunks of one era and
 //!   caps them at `MaxUnlockingChunks`; `withdraw_unbonded` releases every
 //!   matured chunk and kills an empty ledger; a slash hits active and
-//!   unlocking alike. The bond is a `Balances` lock, as on chain.
+//!   unlocking alike. The stake is a `Balances` hold, as on chain, so the
+//!   free balance does not include it.
 //! - `MockBroker` — the energy broker's `LNRG → VTRS` path at a fixed rate
 //!   with a 1 % fee, paying from `BROKER`'s VTRS and burning the LNRG.
 //!   `InsufficientLiquidity` when `BROKER` is short, like the real one.
@@ -27,10 +29,10 @@ use crate as pallet_launch_treasury;
 use frame_support::{
     construct_runtime, derive_impl, parameter_types,
     traits::{
+        fungible,
         fungibles::Mutate as _,
         tokens::{Fortitude, Precision, Preservation},
-        AsEnsureOriginWithArg, ConstU128, ConstU16, ConstU32, ConstU64, Contains, LockIdentifier,
-        LockableCurrency, WithdrawReasons,
+        AsEnsureOriginWithArg, ConstU128, ConstU16, ConstU32, ConstU64, Contains, VariantCount,
     },
     PalletId,
 };
@@ -109,6 +111,31 @@ impl pallet_balances::Config for Test {
     type ExistentialDeposit = ConstU128<ED>;
     type AccountStore = System;
     type MaxLocks = ConstU32<4>;
+    type RuntimeHoldReason = HoldReason;
+}
+
+/// The reason `energy-generation` holds a stake for. No pallet in this
+/// runtime declares a hold reason, so `Balances` takes this enum directly.
+#[derive(
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    MaxEncodedLen,
+    TypeInfo,
+    RuntimeDebug,
+)]
+pub enum HoldReason {
+    Staking,
+}
+
+impl VariantCount for HoldReason {
+    const VARIANT_COUNT: u32 = 1;
 }
 
 parameter_types! {
@@ -319,8 +346,6 @@ thread_local! {
     pub static COOPERATE_CALLS: RefCell<Vec<Vec<(Acc, u128)>>> = const { RefCell::new(Vec::new()) };
 }
 
-const STAKING_LOCK: LockIdentifier = *b"stakelck";
-
 pub fn err(s: &'static str) -> DispatchError {
     DispatchError::Other(s)
 }
@@ -335,18 +360,23 @@ impl MockStaking {
     fn with<R>(f: impl FnOnce(&mut BTreeMap<Acc, Ledger>) -> R) -> R {
         LEDGER.with(|l| f(&mut l.borrow_mut()))
     }
-    fn relock(stash: &Acc, ledger: &Ledger) {
-        let total = ledger.total();
-        if total == 0 {
-            <Balances as LockableCurrency<Acc>>::remove_lock(STAKING_LOCK, stash);
-        } else {
-            <Balances as LockableCurrency<Acc>>::set_lock(
-                STAKING_LOCK,
-                stash,
-                total,
-                WithdrawReasons::all(),
-            );
-        }
+    /// What `bond` and `bond_extra` can add to the stake: the free balance
+    /// minus ED.
+    fn free_to_stake(stash: &Acc) -> u128 {
+        <Balances as fungible::Inspect<Acc>>::reducible_balance(
+            stash,
+            Preservation::Preserve,
+            Fortitude::Force,
+        )
+    }
+    /// Holds `ledger.total()` for `stash`, holding more or releasing the
+    /// difference.
+    fn update_stake(stash: &Acc, ledger: &Ledger) -> DispatchResult {
+        <Balances as fungible::MutateHold<Acc>>::set_on_hold(
+            &HoldReason::Staking,
+            stash,
+            ledger.total(),
+        )
     }
     pub fn ledger(stash: &Acc) -> Option<Ledger> {
         Self::with(|m| m.get(stash).cloned())
@@ -362,8 +392,10 @@ impl MockStaking {
                 for c in l.unlocking.iter_mut() {
                     c.1 = cut(c.1);
                 }
-                // The slashed VTRS leaves the stash (to the Treasury on chain), lock or no lock.
-                let _ = <Balances as frame_support::traits::Currency<Acc>>::slash(
+                // The slash comes out of the hold, which is then `l.total()` again. On chain
+                // the slashed VTRS go to the Treasury; here they are burned.
+                let _ = <Balances as fungible::BalancedHold<Acc>>::slash(
+                    &HoldReason::Staking,
                     stash,
                     before - l.total(),
                 );
@@ -374,7 +406,6 @@ impl MockStaking {
                         t.1 = mul_div(t.1, total, old);
                     }
                 }
-                Self::relock(stash, l);
             }
         });
     }
@@ -421,28 +452,23 @@ impl TreasuryStaking<Acc, u128> for MockStaking {
         if Self::is_bonded(stash) {
             return Err(err("AlreadyBonded"));
         }
+        let value = value.min(Self::free_to_stake(stash));
         if value < ED {
             return Err(err("InsufficientBond"));
         }
-        let free = Balances::free_balance(stash);
-        let value = value.min(free);
         let l = Ledger { active: value, ..Default::default() };
-        Self::relock(stash, &l);
+        Self::update_stake(stash, &l)?;
         Self::with(|m| m.insert(*stash, l));
         Ok(())
     }
     fn bond_extra(stash: &Acc, max_additional: u128) -> DispatchResult {
         let mut l = Self::ledger(stash).ok_or(err("NotStash"))?;
-        let free = Balances::free_balance(stash);
-        if let Some(extra) = free.checked_sub(l.total()) {
-            let extra = extra.min(max_additional);
-            l.active += extra;
-            if l.active < ED {
-                return Err(err("InsufficientBond"));
-            }
-            Self::relock(stash, &l);
-            Self::with(|m| m.insert(*stash, l));
+        l.active += Self::free_to_stake(stash).min(max_additional);
+        if l.active < ED {
+            return Err(err("InsufficientBond"));
         }
+        Self::update_stake(stash, &l)?;
+        Self::with(|m| m.insert(*stash, l));
         Ok(())
     }
     fn cooperate(stash: &Acc, targets: Vec<(Acc, u128)>) -> DispatchResult {
@@ -507,7 +533,7 @@ impl TreasuryStaking<Acc, u128> for MockStaking {
                 t.1 = mul_div(t.1, l.active, old);
             }
         }
-        Self::relock(stash, &l);
+        Self::update_stake(stash, &l)?;
         Self::with(|m| m.insert(*stash, l));
         Ok(())
     }
@@ -517,7 +543,7 @@ impl TreasuryStaking<Acc, u128> for MockStaking {
         let (matured, waiting): (Vec<_>, Vec<_>) = l.unlocking.iter().partition(|(e, _)| *e <= era);
         let withdrawn: u128 = matured.iter().map(|(_, v)| v).sum();
         l.unlocking = waiting;
-        Self::relock(stash, &l);
+        Self::update_stake(stash, &l)?;
         if l.total() == 0 {
             Self::with(|m| m.remove(stash));
         } else {
