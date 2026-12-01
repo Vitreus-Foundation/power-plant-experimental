@@ -133,7 +133,7 @@ Rejected: **send retirement proceeds to the protocol** (rent extraction from the
 
 Why a new pallet:
 
-- **The launchpad's central invariant stays auditable in isolation.** LAUNCHPAD_SPEC §5 is built on "no party has a path to withdraw curve or pool funds" and the pallet's fund movements are exactly three (escrow → pool, escrow → treasury sweep, fee claims). A treasury adds a fourth kind — VTRS leaving a pallet account into a *staking lock* and coming back seven days later — and a dispatcher that signs as a pallet account. Putting that in the launchpad widens what a reviewer of #100 has to hold in their head; putting it beside the launchpad keeps §5's proof the size it is.
+- **The launchpad's central invariant stays auditable in isolation.** LAUNCHPAD_SPEC §5 is built on "no party has a path to withdraw curve or pool funds" and the pallet's fund movements are exactly three (escrow → pool, escrow → treasury sweep, fee claims). A treasury adds a fourth kind — VTRS bonded from a pallet account and coming back seven days later — and a dispatcher that signs as a pallet account. Putting that in the launchpad widens what a reviewer of #100 has to hold in their head; putting it beside the launchpad keeps §5's proof the size it is.
 - **Different dependency surface.** The launchpad depends on `pallet_assets` and the DEX. The treasury depends on `energy-generation`, `energy-broker` (`Swap`), `reputation` (only transitively, via cooperate) and the DEX's swap. Those are core Vitreus pallets; a pad that couples to them should do it in one place, and the launchpad should still compile and test without them.
 - **Mainnet wiring stays a no-op.** The DEX binds `Config::TreasurySink = ()` on mainnet exactly as it binds `CreatorFeeRecipient` to a `None` adapter; the launchpad binds `Config::Treasury = ()`. The new pallet is not in the mainnet runtime at all, like the other two.
 - **It has its own storage version and migrations**, and its own benchmarks; the launchpad's do not change when this pallet's do.
@@ -183,9 +183,9 @@ This list is the real cost of the feature. Everything in §3.1 is a decision Vit
 
 | Account | Derivation | Holds |
 |---|---|---|
-| **vault** (stash = controller) | `PalletId(*b"vtrs/lpt").into_account_truncating()` | bonded VTRS (locked by `energy-generation`), pending VTRS (free), LNRG rewards (payee), launch tokens for the instant between buy and burn |
+| **vault** (stash = controller) | `PalletId(*b"vtrs/lpt").into_account_truncating()` | VTRS bonded in `energy-generation`, pending VTRS (free), LNRG rewards (payee), launch tokens for the instant between buy and burn |
 
-One account. It is the stash *and* the controller (standard; `bond` allows it), and the `RewardDestination::Account(vault)` payee — LNRG is a `pallet_assets` balance and is not covered by the staking lock on VTRS, so it can be sold from the same account the principal is bonded in. The 20-byte truncation caveat (LAUNCHPAD_SPEC §0) does not bite: there is no per-launch sub-account to derive.
+One account. It is the stash *and* the controller (standard; `bond` allows it), and the `RewardDestination::Account(vault)` payee — LNRG is a `pallet_assets` balance, not part of the bond, so it can be sold from the same account the principal is bonded in. The 20-byte truncation caveat (LAUNCHPAD_SPEC §0) does not bite: there is no per-launch sub-account to derive.
 
 The vault is created in the upgrade that adds the pallet (§7.4): funded with `ExistentialDeposit` so `OnNewAccount` fires and its reputation record starts. `bond` requires `value ≥ ED`, so the first `stake()` bonds pending plus nothing else; the ED stays free. On a chain that ships the pallet at genesis no upgrade runs and the first fee creates the vault instead; `note_fee` then withholds the ED from that fee (`VaultFunded`, §9.6), so either way the vault carries an ED that no record accounts for and that outlives every launch — the last retirement slice would otherwise have to spend the account's final unit while a consumer reference (late-era LNRG) keeps it alive, which Balances refuses.
 
