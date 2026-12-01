@@ -1165,17 +1165,16 @@ pub mod pallet {
             } else {
                 Zero::zero()
             };
-            let held = Self::assets_balance(Self::native(), &vault);
-            let expected = ed
-                .saturating_add(pending)
-                .saturating_add(pending_burn)
-                .saturating_add(T::Staking::total(&vault));
+            // The stake is not in the free balance: `energy-generation` holds
+            // it and checks the hold against `ledger.total` itself.
+            let free = Self::assets_balance(Self::native(), &vault);
+            let expected = ed.saturating_add(pending).saturating_add(pending_burn);
             // A floor, not an equality: anyone can send the vault VTRS, and
             // nothing accounts for it or moves it. What the invariant guards
             // is that the records never claim more than the vault holds (R5).
             frame_support::ensure!(
-                held >= expected,
-                "I-T1: vault VTRS < ED + pending + pending_burn + ledger.total"
+                free >= expected,
+                "I-T1: vault free VTRS < ED + pending + pending_burn"
             );
             if !CooperationStale::<T>::get() && T::Staking::is_cooperating(&vault) {
                 // Exact after this pallet's own retarget; a slash in between
