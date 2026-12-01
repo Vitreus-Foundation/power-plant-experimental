@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mock::*;
-use frame_support::{assert_noop, assert_ok};
+use frame_support::{assert_noop, assert_ok, traits::fungible::InspectHold};
 use pallet_launchpad::{Curves, Launches};
 use pallet_vitreus_dex::{Pools, ProtocolFeesUnclaimed};
 use sp_runtime::DispatchError::BadOrigin;
@@ -171,8 +171,9 @@ fn t_l1_fee_to_pending_to_shares_at_price() {
         assert_eq!(cooperated(), active());
         assert!(!CooperationStale::<Test>::get());
         assert_eq!(LaunchTreasury::staked_value(a), Some(p));
-        // The bond is a lock: pending is spendable, the stake is not.
-        assert_eq!(Balances::usable_balance(vault()), ED);
+        // The bond is a hold: the stake leaves the free balance, which keeps only the ED.
+        assert_eq!(Balances::balance_on_hold(&HoldReason::Staking, &vault()), p);
+        assert_eq!(vtrs(vault()), ED);
         ok_state();
 
         // A second launch at the same price gets shares 1:1.
@@ -702,7 +703,7 @@ fn t_l8_from_genesis_first_fee_withholds_ed_so_retirement_closes() {
         assert_ok!(retire(a));
         MockStaking::set_era(10 + BONDING_DURATION);
         assert_ok!(finalize(a));
-        assert_eq!(MockStaking::total(&vault()), 0, "ledger gone: no lock keeps the account alive");
+        assert_eq!(MockStaking::total(&vault()), 0, "ledger gone: no hold keeps the account alive");
         assert_eq!(treasury(a).status, TreasuryStatus::Retired);
 
         // A late payout for an era the vault was still exposed in.
